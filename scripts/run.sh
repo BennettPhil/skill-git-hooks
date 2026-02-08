@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF' >&2
+Usage: run.sh --hook <HOOK_NAME> --check <CHECK> [OPTIONS]
+       run.sh --list [OPTIONS]
+       run.sh --remove <HOOK_NAME> [OPTIONS]
+
+Install, list, or remove git hooks.
+
+Hooks: pre-commit, pre-push, commit-msg
+Checks: lint, test, format, branch-name, commit-format, custom:<command>
+
+Options:
+  --hook HOOK       Hook type: pre-commit, pre-push, commit-msg
+  --check CHECK     Check to add (can be specified multiple times)
+  --repo DIR        Git repo path (default: current directory)
+  --list            List installed hooks
+  --remove HOOK     Remove a hook
+  --force           Overwrite existing hooks
+  --help            Show this help message
+
+Examples:
+  run.sh --hook pre-commit --check lint --check format
+  run.sh --hook commit-msg --check commit-format
+  run.sh --hook pre-push --check test
+  run.sh --list
+EOF
+  exit 0
+}
+
+HOOK=""
+CHECKS=()
+REPO="."
+LIST=false
+REMOVE=""
+FORCE=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --help) usage ;;
+    --hook) HOOK="$2"; shift 2 ;;
+    --check) CHECKS+=("$2"); shift 2 ;;
+    --repo) REPO="$2"; shift 2 ;;
+    --list) LIST=true; shift ;;
+    --remove) REMOVE="$2"; shift 2 ;;
+    --force) FORCE=true; shift ;;
+    -*)
+      echo "Error: Unknown option '$1'" >&2
+      exit 1
+      ;;
+    *)
+      echo "Error: Unexpected argument '$1'" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Validate repo
+HOOKS_DIR="$REPO/.git/hooks"
+if [[ ! -d "$REPO/.git" ]]; then
+  echo "Error: Not a git repository: $REPO" >&2
+  exit 1
+fi
+
+# List mode
+if [[ "$LIST" = true ]]; then
+  echo "Installed hooks in $REPO:"
+  found=false
+  for hook_file in "$HOOKS_DIR"/*; do
+    [[ -f "$hook_file" ]] || continue
+    name=$(basename "$hook_file")
+    [[ "$name" = *.sample ]] && continue
+    if [[ -x "$hook_file" ]]; then
+      echo "  ✓ $name"
+      found=true
+    fi
+  done
+  if [[ "$found" = false ]]; then
+    echo "  (none)"
+  fi
+  exit 0
+fi
+
+# Remove mode
+if [[ -n "$REMOVE" ]]; then
+  hook_path="$HOOKS_DIR/$REMOVE"
+  if [[ -f "$hook_path" ]]; then
+    rm "$hook_path"
+    echo "Removed hook: $REMOVE"
+  else
+    echo "Hook not found: $REMOVE" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+# Install mode
+if [[ -z "$HOOK" ]]; then
+  echo "Error: --hook is required. Use --help for usage." >&2
+  exit 1
+fi
+
+# Validate hook name
+case "$HOOK" in
+  pre-commit|pre-push|commit-msg|post-merge|post-checkout) ;;
+  *)
+    echo "Error: Unknown hook type: $HOOK" >&2
+    exit 1
+    ;;
+esac
+
+if [[ ${#CHECKS[@]} -eq 0 ]]; then
+  echo "Error: At least one --check is required." >&2
+  exit 1
+fi
+
+# Check if hook exists
+HOOK_PATH="$HOOKS_DIR/$HOOK"
+if [[ -f "$HOOK_PATH" && "$FORCE" = false ]]; then
+  echo "Error: Hook already exists: $HOOK. Use --force to overwrite." >&2
+  exit 1
+fi
+
+# Build hook script
+generate_check() {
+  local check="$1"
+  case "$check" in
+    lint)
+      cat <<'HOOK'
+echo "Running linter..."
+if command -v npm >/dev/null 2>&1 && [ -f package.json ]; then
+  npm run lint 2>/dev/null || { echo "Lint failed!"; exit 1; }
+elif command -v python3 >/dev/null 2>&1 && [ -f setup.py ] || [ -f pyproject.toml ]; then
+  python3 -m flake8 . 2>/dev/null || python3 -m ruff check . 2>/dev/null || true
+fi
+HOOK
+      ;;
+    test)
+      cat <<'HOOK'
+echo "Running tests..."
+if command -v npm >/dev/null 2>&1 && [ -f package.json ]; then
+  npm test 2>/dev/null || { echo "Tests failed!"; exit 1; }
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -m pytest 2>/dev/null || true
+elif command -v go >/dev/null 2>&1 && [ -f go.mod ]; then
+  go test ./... 2>/dev/null || { echo "Tests failed!"; exit 1; }
+fi
+HOOK
+      ;;
+    format)
+      cat <<'HOOK'
+echo "Checking formatting..."
+if command -v npm >/dev/null 2>&1 && [ -f package.json ]; then
+  npm run format:check 2>/dev/null || npm run prettier -- --check . 2>/dev/null || true
+fi
+HOOK
+      ;;
+    branch-name)
+      cat <<'HOOK'
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+PATTERN="^(feature|fix|hotfix|release|chore)/[a-z0-9._-]+$"
+if [[ ! "$BRANCH" =~ $PATTERN ]] && [[ "$BRANCH" != "main" ]] && [[ "$BRANCH" != "master" ]] && [[ "$BRANCH" != "develop" ]]; then
+  echo "Branch name '$BRANCH' doesn't match pattern: $PATTERN"
+  exit 1
+fi
+HOOK
+      ;;
+    commit-format)
+      cat <<'HOOK'
+MSG_FILE="$1"
+MSG=$(cat "$MSG_FILE")
+PATTERN="^(feat|fix|refactor|docs|style|test|chore|perf|ci|build|revert)(\(.+\))?!?: .{3,}"
+if [[ ! "$MSG" =~ $PATTERN ]]; then
+  echo "Commit message doesn't follow Conventional Commits format."
+  echo "Expected: type(scope): description"
+  echo "Got: $MSG"
+  exit 1
+fi
+HOOK
+      ;;
+    custom:*)
+      local cmd="${check#custom:}"
+      echo "echo \"Running: $cmd\""
+      echo "$cmd || { echo \"Custom check failed: $cmd\"; exit 1; }"
+      ;;
+    *)
+      echo "echo \"Unknown check: $check\"" >&2
+      ;;
+  esac
+}
+
+# Assemble the hook
+{
+  echo '#!/usr/bin/env bash'
+  echo 'set -euo pipefail'
+  echo ''
+  echo "# Generated by git-hooks skill"
+  echo "# Hook: $HOOK"
+  echo "# Checks: ${CHECKS[*]}"
+  echo ''
+  for check in "${CHECKS[@]}"; do
+    echo "# --- $check ---"
+    generate_check "$check"
+    echo ''
+  done
+} > "$HOOK_PATH"
+
+chmod +x "$HOOK_PATH"
+echo "Installed $HOOK hook with checks: ${CHECKS[*]}"
